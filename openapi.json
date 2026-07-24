@@ -1,0 +1,558 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Flock Portal Proxy API",
+    "version": "1.0.0",
+    "description": "Clean REST API proxy and MongoDB-cached layer over the legacy Urja-Ops energy management portal.\n\n## Authentication\nThis proxy manages the portal session internally. Use `POST /api/auth/login` to trigger a session, or let any meter endpoint auto-login on first access.\n\n## Response Envelope\nAll responses — success and error — share a consistent JSON shape:\n```json\n{ \"success\": true, \"data\": {}, \"meta\": { \"timestamp\": \"...\", \"requestId\": \"...\" } }\n```\n\n## Interactive Docs\nThis spec is served at `/docs` (Swagger UI) and `/openapi.json` (raw download).",
+    "contact": {
+      "name": "Flock Energy Engineering",
+      "url": "https://flockenergy.tech"
+    }
+  },
+  "servers": [
+    { "url": "http://localhost:3000", "description": "Local development" },
+    { "url": "https://api.flockenergy.tech", "description": "Production (example)" }
+  ],
+  "tags": [
+    { "name": "System",  "description": "Health and metadata" },
+    { "name": "Auth",    "description": "Portal session management" },
+    { "name": "Meters",  "description": "Meter data (cache-aside from MongoDB / portal)" },
+    { "name": "Cache",   "description": "Cache administration and statistics" }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["System"],
+        "summary": "Health check",
+        "description": "Returns server, MongoDB, and portal session status. Useful for load-balancer probes.",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Service is healthy",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" },
+                "example": {
+                  "success": true,
+                  "data": {
+                    "status": "healthy",
+                    "db": "connected",
+                    "session": { "isAuthenticated": true, "authenticatedAt": "2026-07-23T16:00:00.000Z" }
+                  },
+                  "meta": { "timestamp": "2026-07-23T16:00:00.000Z", "requestId": "uuid" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Trigger portal login",
+        "description": "Forces a fresh login to the Urja-Ops portal using stored credentials. Safe to call when already authenticated — will re-authenticate.",
+        "operationId": "login",
+        "responses": {
+          "200": {
+            "description": "Login successful",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuthLoginResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/AuthFailed" },
+          "503": { "$ref": "#/components/responses/PortalUnavailable" }
+        }
+      }
+    },
+    "/api/auth/logout": {
+      "post": {
+        "tags": ["Auth"],
+        "summary": "Log out from portal",
+        "description": "Clears the portal session and wipes the shared cookie jar. Subsequent portal requests will trigger a fresh login.",
+        "operationId": "logout",
+        "responses": {
+          "200": {
+            "description": "Logout successful",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SessionResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/status": {
+      "get": {
+        "tags": ["Auth"],
+        "summary": "Session status",
+        "description": "Returns the current portal session state. No credentials included.",
+        "operationId": "getAuthStatus",
+        "responses": {
+          "200": {
+            "description": "Session snapshot",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SessionResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/meters": {
+      "get": {
+        "tags": ["Meters"],
+        "summary": "List meters",
+        "description": "Returns a paginated list of meters. Served from MongoDB cache when fresh (within CACHE_TTL_SECONDS); falls back to the portal on miss or stale.",
+        "operationId": "listMeters",
+        "parameters": [
+          { "$ref": "#/components/parameters/page" },
+          { "$ref": "#/components/parameters/limit" },
+          { "$ref": "#/components/parameters/status" },
+          { "$ref": "#/components/parameters/type" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated meter list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MeterListResponse" }
+              }
+            }
+          },
+          "503": { "$ref": "#/components/responses/PortalUnavailable" }
+        }
+      }
+    },
+    "/api/meters/search": {
+      "get": {
+        "tags": ["Meters"],
+        "summary": "Geo + attribute search",
+        "description": "Filters meters against the local MongoDB cache using any combination of attribute filters and geospatial queries. Requires meters to already be cached (call `GET /api/meters` first to warm the cache).\n\n**Proximity example:** `?lng=72.8777&lat=19.0760&maxDistanceKm=2`\n\n**Bounding box example:** `?minLng=72.80&minLat=19.00&maxLng=72.95&maxLat=19.15`",
+        "operationId": "searchMeters",
+        "parameters": [
+          { "$ref": "#/components/parameters/page" },
+          { "$ref": "#/components/parameters/limit" },
+          { "$ref": "#/components/parameters/status" },
+          { "$ref": "#/components/parameters/type" },
+          { "name": "zoneId",        "in": "query", "schema": { "type": "string" }, "description": "Filter by hierarchy zone ID" },
+          { "name": "divisionId",    "in": "query", "schema": { "type": "string" }, "description": "Filter by hierarchy division ID" },
+          { "name": "substationId",  "in": "query", "schema": { "type": "string" }, "description": "Filter by substation ID" },
+          { "name": "feederId",      "in": "query", "schema": { "type": "string" }, "description": "Filter by feeder ID" },
+          { "name": "dtcId",         "in": "query", "schema": { "type": "string" }, "description": "Filter by Distribution Transformer Centre ID" },
+          { "name": "siteId",        "in": "query", "schema": { "type": "string" }, "description": "Filter by site ID" },
+          { "name": "lng",           "in": "query", "schema": { "type": "number" }, "description": "Longitude for proximity search (requires lat + maxDistanceKm)" },
+          { "name": "lat",           "in": "query", "schema": { "type": "number" }, "description": "Latitude for proximity search" },
+          { "name": "maxDistanceKm", "in": "query", "schema": { "type": "number", "default": 5 }, "description": "Search radius in km" },
+          { "name": "minLng",        "in": "query", "schema": { "type": "number" }, "description": "Bounding box — minimum longitude" },
+          { "name": "minLat",        "in": "query", "schema": { "type": "number" }, "description": "Bounding box — minimum latitude" },
+          { "name": "maxLng",        "in": "query", "schema": { "type": "number" }, "description": "Bounding box — maximum longitude" },
+          { "name": "maxLat",        "in": "query", "schema": { "type": "number" }, "description": "Bounding box — maximum latitude" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered meter list from cache",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MeterListResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/meters/cache/stats": {
+      "get": {
+        "tags": ["Cache"],
+        "summary": "Cache statistics",
+        "description": "Returns in-process cache hit/miss/stale counters since last server restart.",
+        "operationId": "getCacheStats",
+        "responses": {
+          "200": {
+            "description": "Cache stats",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CacheStatsResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/meters/cache/invalidate": {
+      "post": {
+        "tags": ["Cache"],
+        "summary": "Invalidate one meter's cache",
+        "description": "Sets `cachedAt = null` for a single meter document. The next read for this meter will re-fetch from the portal.",
+        "operationId": "invalidateCache",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["meterId"],
+                "properties": {
+                  "meterId": { "type": "string", "example": "MTR-001", "description": "Portal meter ID to invalidate" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Cache invalidated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SuccessEnvelope" } } } },
+          "400": { "$ref": "#/components/responses/ValidationError" }
+        }
+      }
+    },
+    "/api/meters/cache/invalidate-all": {
+      "post": {
+        "tags": ["Cache"],
+        "summary": "Invalidate entire cache",
+        "description": "Sets `cachedAt = null` for ALL meter documents. Every subsequent meter read will re-fetch from the portal. Use with care.",
+        "operationId": "invalidateAllCache",
+        "responses": {
+          "200": { "description": "All caches invalidated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SuccessEnvelope" } } } }
+        }
+      }
+    },
+    "/api/meters/{id}": {
+      "get": {
+        "tags": ["Meters"],
+        "summary": "Get meter by ID",
+        "description": "Returns a single meter. Served from cache when fresh; falls back to portal on miss or stale.",
+        "operationId": "getMeterById",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Portal meter ID", "example": "MTR-001" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Meter object",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MeterResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/PortalUnavailable" }
+        }
+      }
+    },
+    "/api/meters/{id}/readings": {
+      "get": {
+        "tags": ["Meters"],
+        "summary": "Get meter readings",
+        "description": "Returns time-series readings for a meter, always fetched live from the portal (not cached).",
+        "operationId": "getMeterReadings",
+        "parameters": [
+          { "name": "id",    "in": "path",  "required": true,  "schema": { "type": "string" }, "description": "Portal meter ID" },
+          { "name": "from",  "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" }, "description": "ISO-8601 start timestamp" },
+          { "name": "to",    "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" }, "description": "ISO-8601 end timestamp" },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "default": 100, "minimum": 1, "maximum": 1000 }, "description": "Max number of readings to return" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Meter readings",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ReadingsResponse" }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/PortalUnavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "page":   { "name": "page",   "in": "query", "schema": { "type": "integer", "minimum": 1, "default": 1 },   "description": "Page number" },
+      "limit":  { "name": "limit",  "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }, "description": "Results per page" },
+      "status": { "name": "status", "in": "query", "schema": { "type": "string", "enum": ["ACTIVE", "INACTIVE", "FAULTY", "MAINTENANCE"] }, "description": "Filter by meter status" },
+      "type":   { "name": "type",   "in": "query", "schema": { "type": "string", "enum": ["SMART", "PREPAID", "POSTPAID", "INDUSTRIAL", "COMMERCIAL", "RESIDENTIAL"] }, "description": "Filter by meter type" }
+    },
+    "schemas": {
+      "SuccessEnvelope": {
+        "type": "object",
+        "properties": {
+          "success":  { "type": "boolean", "example": true },
+          "data":     { "type": "object" },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "timestamp": { "type": "string", "format": "date-time" },
+              "requestId": { "type": "string", "format": "uuid" }
+            }
+          }
+        }
+      },
+      "ErrorEnvelope": {
+        "type": "object",
+        "properties": {
+          "success": { "type": "boolean", "example": false },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code":       { "type": "string", "example": "SESSION_EXPIRED" },
+              "message":    { "type": "string", "example": "Portal session expired and could not be refreshed" },
+              "statusCode": { "type": "integer", "example": 401 }
+            }
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "timestamp": { "type": "string", "format": "date-time" },
+              "requestId": { "type": "string", "format": "uuid" }
+            }
+          }
+        }
+      },
+      "SessionStatus": {
+        "type": "object",
+        "properties": {
+          "isAuthenticated": { "type": "boolean" },
+          "username":        { "type": "string",  "nullable": true, "example": "operator@urja.local" },
+          "authenticatedAt": { "type": "string",  "nullable": true, "format": "date-time" }
+        }
+      },
+      "SessionResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "session": { "$ref": "#/components/schemas/SessionStatus" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "AuthLoginResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "session":        { "$ref": "#/components/schemas/SessionStatus" },
+                  "portalResponse": { "type": "object", "description": "Raw auth response from the portal" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "HealthResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "status":  { "type": "string", "example": "healthy" },
+                  "db":      { "type": "string", "enum": ["connected", "connecting", "disconnected", "disconnecting"], "example": "connected" },
+                  "session": { "$ref": "#/components/schemas/SessionStatus" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "Meter": {
+        "type": "object",
+        "properties": {
+          "id":           { "type": "string", "example": "MTR-001" },
+          "name":         { "type": "string", "example": "Block A — Main Incomer" },
+          "serialNumber": { "type": "string", "example": "SN-20240001" },
+          "type":         { "type": "string", "enum": ["SMART","PREPAID","POSTPAID","INDUSTRIAL","COMMERCIAL","RESIDENTIAL","UNKNOWN"] },
+          "status":       { "type": "string", "enum": ["ACTIVE","INACTIVE","FAULTY","MAINTENANCE","UNKNOWN"] },
+          "location": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "type":        { "type": "string", "example": "Point" },
+              "coordinates": { "type": "array", "items": { "type": "number" }, "example": [72.8777, 19.0760], "description": "GeoJSON [longitude, latitude]" },
+              "address":     { "type": "string" }
+            }
+          },
+          "hierarchy": {
+            "type": "object",
+            "properties": {
+              "zoneId":         { "type": "string" },
+              "zoneName":       { "type": "string" },
+              "divisionId":     { "type": "string" },
+              "divisionName":   { "type": "string" },
+              "substationId":   { "type": "string" },
+              "substationName": { "type": "string" },
+              "feederId":       { "type": "string" },
+              "feederName":     { "type": "string" },
+              "dtcId":          { "type": "string" },
+              "dtcName":        { "type": "string" },
+              "siteId":         { "type": "string" },
+              "siteName":       { "type": "string" }
+            }
+          },
+          "specs": {
+            "type": "object",
+            "properties": {
+              "capacity":        { "type": "number" },
+              "unit":            { "type": "string", "example": "kWh" },
+              "ctRatio":         { "type": "string", "example": "200/5" },
+              "phase":           { "type": "string", "enum": ["SINGLE","THREE","UNKNOWN"] },
+              "manufacturer":    { "type": "string" },
+              "model":           { "type": "string" },
+              "firmwareVersion": { "type": "string" },
+              "installedAt":     { "type": "string", "format": "date-time", "nullable": true },
+              "warrantyExpiry":  { "type": "string", "format": "date-time", "nullable": true }
+            }
+          },
+          "consumptionHistory": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "period":                  { "type": "string", "example": "2026-06" },
+                "startDate":               { "type": "string", "format": "date-time" },
+                "endDate":                 { "type": "string", "format": "date-time" },
+                "consumption":             { "type": "number" },
+                "unit":                    { "type": "string" },
+                "peakDemand":              { "type": "number" },
+                "averageDailyConsumption": { "type": "number" }
+              }
+            }
+          },
+          "_cache": {
+            "type": "object",
+            "properties": {
+              "cachedAt":     { "type": "string", "format": "date-time", "nullable": true },
+              "cacheVersion": { "type": "integer" },
+              "isStale":      { "type": "boolean" },
+              "source":       { "type": "string", "enum": ["PORTAL","MANUAL","IMPORT"] }
+            }
+          }
+        }
+      },
+      "Reading": {
+        "type": "object",
+        "properties": {
+          "meterId":     { "type": "string" },
+          "timestamp":   { "type": "string", "format": "date-time" },
+          "value":       { "type": "number" },
+          "unit":        { "type": "string", "example": "kWh" },
+          "quality":     { "type": "string", "example": "GOOD" },
+          "isEstimated": { "type": "boolean" }
+        }
+      },
+      "CacheStats": {
+        "type": "object",
+        "properties": {
+          "hits":          { "type": "integer" },
+          "misses":        { "type": "integer" },
+          "staleHits":     { "type": "integer" },
+          "writes":        { "type": "integer" },
+          "errors":        { "type": "integer" },
+          "totalRequests": { "type": "integer" },
+          "hitRate":       { "type": "string", "example": "72.3%" },
+          "ttlSeconds":    { "type": "integer", "example": 900 }
+        }
+      },
+      "MeterListResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "meters":    { "type": "array", "items": { "$ref": "#/components/schemas/Meter" } },
+                  "total":     { "type": "integer" },
+                  "page":      { "type": "integer" },
+                  "limit":     { "type": "integer" },
+                  "fromCache": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "MeterResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          { "properties": { "data": { "$ref": "#/components/schemas/Meter" } } }
+        ]
+      },
+      "ReadingsResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          {
+            "properties": {
+              "data": {
+                "type": "object",
+                "properties": {
+                  "readings": { "type": "array", "items": { "$ref": "#/components/schemas/Reading" } },
+                  "meterId":  { "type": "string" },
+                  "count":    { "type": "integer" }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "CacheStatsResponse": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SuccessEnvelope" },
+          { "properties": { "data": { "$ref": "#/components/schemas/CacheStats" } } }
+        ]
+      }
+    },
+    "responses": {
+      "ValidationError": {
+        "description": "Bad request — missing or invalid parameter",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorEnvelope" },
+            "example": { "success": false, "error": { "code": "VALIDATION_ERROR", "message": "Request body must include a non-empty meterId string", "statusCode": 400 }, "meta": { "timestamp": "2026-07-23T16:00:00Z", "requestId": "uuid" } }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Resource not found",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorEnvelope" },
+            "example": { "success": false, "error": { "code": "NOT_FOUND", "message": "Meter MTR-999 not found or could not be parsed", "statusCode": 404 }, "meta": {} }
+          }
+        }
+      },
+      "AuthFailed": {
+        "description": "Portal authentication failed",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorEnvelope" },
+            "example": { "success": false, "error": { "code": "AUTH_FAILED", "message": "Portal authentication failed: Invalid credentials", "statusCode": 401 }, "meta": {} }
+          }
+        }
+      },
+      "PortalUnavailable": {
+        "description": "Portal unreachable or session refresh exhausted",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorEnvelope" },
+            "example": { "success": false, "error": { "code": "SESSION_REFRESH_EXHAUSTED", "message": "Portal request failed after 3 re-auth attempts", "statusCode": 503 }, "meta": {} }
+          }
+        }
+      }
+    }
+  }
+}

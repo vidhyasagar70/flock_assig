@@ -1,0 +1,32 @@
+{
+  "name": "flock-portal-proxy",
+  "version": "1.0.0",
+  "description": "Clean REST API proxy over the legacy Urja-Ops energy management portal",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
+    "lint": "eslint \"src/**/*.js\"",
+    "check": "node --check src/index.js && node --check src/config/env.js && node --check src/client/portalClient.js && node --check src/services/authService.js && node --check src/services/meterService.js && node --check src/controllers/authController.js && node --check src/controllers/meterController.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "axios-cookiejar-support": "^4.0.7",
+    "axios-retry": "^4.5.0",
+    "dotenv": "^16.4.5",
+    "envalid": "^8.0.0",
+    "express": "^4.19.2",
+    "express-async-errors": "^3.1.1",
+    "mongoose": "^8.5.1",
+    "swagger-ui-express": "^5.0.1",
+    "tough-cookie": "^4.1.4",
+    "winston": "^3.13.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.5.0",
+    "nodemon": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,53 @@
+version: "3.9"
+
+services:
+  # ── MongoDB ────────────────────────────────────────────────────────────────
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ── Flock Portal Proxy ─────────────────────────────────────────────────────
+  proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # MongoDB — uses service name as host
+      MONGO_URI: mongodb://mongo:27017/flock_portal
+      # Legacy portal credentials
+      PORTAL_URL: ${PORTAL_URL:-https://urja-ops.flockenergy.tech}
+      PORTAL_USER: ${PORTAL_USER:-operator@urja.local}
+      PORTAL_PASS: ${PORTAL_PASS:-urja-ops-2026}
+      # Tuning
+      SESSION_RETRY_LIMIT: ${SESSION_RETRY_LIMIT:-3}
+      PORTAL_TIMEOUT_MS: ${PORTAL_TIMEOUT_MS:-10000}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-900}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  mongo_data:
+    driver: local
